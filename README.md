@@ -28,15 +28,17 @@ no MQTT broker, no Raspberry Pi.
   (last restart reason, uptime, free memory).
 - **Playback** — `select` entities to **start a pattern or playlist** from the
   table's on-card library. The lists are fetched once and cached (they can be
-  large); a **Refresh library** button re-reads them on demand.
+  large); a **Refresh library** button re-reads them on demand. An unchanged
+  pattern list is revalidated by ETag, so the table answers a tiny 304. A list
+  that fails to load is retried after 1 minute, backing off to 15.
 - **Buttons** — Home, Stop (halts the current pattern and any active playlist),
   Pause, Resume, Skip pattern, and Refresh library.
 - **Numbers** — base speed (mm/min), applied mid-pattern, plus the LED
   animation/ball parameters.
-- **Update** — an `update` entity that surfaces the firmware version (`fw`) and
+- **Update** — an `update` entity that surfaces the firmware version (`fw`),
   notifies when a newer release is available (checked against the firmware
-  repo's GitHub releases every 6 h). Notification only, with release notes and a
-  link — flash from the mobile app or the table's web UI.
+  repo's GitHub releases every 6 h) with release notes, and **installs it**.
+  See [Firmware updates](#firmware-updates) for what an install does.
 
 State is polled from `GET /sand_status` every 5 s — a background cadence that
 keeps the integration's footprint small on the table's single-client,
@@ -84,6 +86,30 @@ Discovered tables appear under **Settings → Devices & services** — just conf
 To add one manually: **Add integration → Dune Weaver** and enter the table's IP
 address (prefer the IP over `<host>.local` if mDNS is unreliable on your
 network).
+
+### Firmware updates
+
+Pressing **Install** on the table's firmware entity flashes it over the air:
+
+1. The release's `manifest.json` is read to find the image for the table's
+   chip (`mcu` in `/sand_status`: `esp32` or `esp32s3`; every release ships
+   both), and the downloaded image is checked against the size and SHA-256 the
+   manifest lists for it. A release with no image for that chip is **refused**,
+   and so is a multi-chip release for a table too old to report its chip: an
+   image for the wrong chip is the one thing an OTA write can't recover from.
+2. **A running pattern is stopped first** (which also cancels an active
+   playlist). The firmware rejects an update while a job is running or paused,
+   so this is what makes an install from HA possible at all; it does not resume
+   afterwards.
+3. The image goes to the board's *inactive* OTA slot, so a failed or truncated
+   upload leaves the running firmware untouched. On success the board reboots
+   and the entity waits (up to ~3 min) for it to come back reporting the new
+   version.
+
+The whole thing takes a couple of minutes on a table's single-client web server;
+the entity reports progress while it runs. Tables with an API password set
+(`$Sand/Password`) will refuse — this integration has no way to send the key, so
+update those from the mobile app or the table's web UI.
 
 ### When a table changes IP address
 

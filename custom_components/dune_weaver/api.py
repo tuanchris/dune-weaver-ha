@@ -9,11 +9,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Mapping
 from typing import Any
 
-from aiohttp import ClientError, ClientSession
+from aiohttp import ClientError, ClientSession, FormData
 
 REQUEST_TIMEOUT = 10
+# An OTA POST hands the board a ~1.7 MB image that it writes to flash as the
+# bytes land, over a server that reads one client at a time.
+OTA_UPLOAD_TIMEOUT = 300
 
 
 class DuneWeaverError(Exception):
@@ -52,23 +56,58 @@ class DuneWeaverClient:
         # poll racing a slider drag's writes.
         self._lock = asyncio.Lock()
 
-    async def _request(self, path: str, params: dict[str, Any] | None = None) -> str:
+    async def _request_full(
+        self,
+        path: str,
+        params: dict[str, Any] | None = None,
+        *,
+        method: str = "GET",
+        data: Any = None,
+        timeout: int = REQUEST_TIMEOUT,
+    ) -> tuple[int, str]:
+        """Make one request and hand back (status, body) without raising on 4xx.
+
+        /updatefw answers 409 "busy" and 500 "failed" as part of its contract,
+        so those need reading rather than raising.
+        """
+        status, body, _ = await self._exchange(
+            path, params, method=method, data=data, timeout=timeout
+        )
+        return status, body
+
+    async def _exchange(
+        self,
+        path: str,
+        params: dict[str, Any] | None = None,
+        *,
+        method: str = "GET",
+        data: Any = None,
+        timeout: int = REQUEST_TIMEOUT,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, str, Mapping[str, str]]:
+        """One request: (status, body, response headers), never raising on 4xx."""
         url = f"{self.base_url}{path}"
         # Don't pool the connection: the board force-closes after every response
         # (Connection: close), so a pooled socket is already dead; closing our
         # side too avoids a doomed reuse attempt and keeps zero idle sockets.
-        headers = {"Connection": "close"}
-        try:
-            async with self._lock, asyncio.timeout(REQUEST_TIMEOUT):
-                resp = await self._session.get(url, params=params, headers=headers)
-                body = await resp.text()
-        except (TimeoutError, ClientError) as err:
-            raise DuneWeaverConnectionError(f"Cannot reach {url}: {err}") from err
-        if resp.status >= 400:
-            detail = body.strip()[:200]
-            if resp.status == 503 and "low memory" in detail.lower():
-                raise DuneWeaverBusyError(resp.status, detail)
-            raise DuneWeaverResponseError(resp.status, detail)
+        headers = {"Connection": "close", **(headers or {})}
+        # The timeout starts once we hold the lock, so it bounds the request
+        # itself and not the queue ahead of it: a 5-minute firmware upload must
+        # not time out every status poll waiting behind it.
+        async with self._lock:
+            try:
+                async with asyncio.timeout(timeout):
+                    resp = await self._session.request(
+                        method, url, params=params, data=data, headers=headers
+                    )
+                    body = await resp.text()
+            except (TimeoutError, ClientError) as err:
+                raise DuneWeaverConnectionError(f"Cannot reach {url}: {err}") from err
+        return resp.status, body, resp.headers
+
+    async def _request(self, path: str, params: dict[str, Any] | None = None) -> str:
+        status, body = await self._request_full(path, params)
+        _raise_for(status, body)
         return body
 
     async def _request_json(self, path: str, params: dict[str, Any] | None = None) -> Any:
@@ -90,8 +129,24 @@ class DuneWeaverClient:
     async def get_settings(self) -> dict[str, Any]:
         return await self._request_json("/sand_settings")
 
-    async def get_patterns(self) -> list[str]:
-        return await self._request_json("/sand_patterns")
+    async def get_patterns(self, etag: str | None = None) -> tuple[list[str] | None, str | None]:
+        """GET /sand_patterns -> (patterns, etag).
+
+        Pass the last ETag: an unchanged catalog answers 304 with no body and
+        this returns (None, etag), so keep your copy. A revalidation is also
+        exempt from the board's low-heap 503, where a full read is not.
+        """
+        status, body, headers = await self._exchange(
+            "/sand_patterns", headers={"If-None-Match": etag} if etag else None
+        )
+        if status == 304:
+            return None, etag
+        _raise_for(status, body)
+        try:
+            patterns = json.loads(body)
+        except ValueError as err:
+            raise DuneWeaverError(f"Invalid JSON from /sand_patterns: {body[:100]!r}") from err
+        return patterns, headers.get("ETag")
 
     async def get_playlists(self) -> list[str]:
         return await self._request_json("/sand_playlists")
@@ -154,3 +209,70 @@ class DuneWeaverClient:
     async def playlist_skip(self) -> None:
         """Abort the current pattern and advance to the next."""
         await self.command("$Playlist/Skip")
+
+    # -- firmware update (OTA) -------------------------------------------------
+
+    async def probe_update(self) -> str:
+        """GET /updatefw — "ready" when the board will accept an image.
+
+        "busy" (HTTP 409) means motion, a job, or a *paused* job is in the way:
+        the firmware refuses an update rather than let one kill a pattern
+        mid-run. It does allow updates in Alarm/ConfigAlarm — a wedged board
+        has to stay updatable.
+        """
+        return _ota_status(*await self._request_full("/updatefw"))
+
+    async def upload_firmware(
+        self, image: bytes, filename: str = "firmware.bin"
+    ) -> str:
+        """POST /updatefw — write `image` to the board's inactive OTA slot.
+
+        The size rides in a form field named after the file ("<filename>S"),
+        and it has to arrive *before* the file part: the board reads it when
+        the upload starts, to reject an image too big for the slot. A rejected
+        or truncated image leaves the running slot untouched.
+        """
+        form = FormData()
+        form.add_field(f"{filename}S", str(len(image)))
+        form.add_field(
+            filename, image, filename=filename, content_type="application/octet-stream"
+        )
+        return _ota_status(
+            *await self._request_full(
+                "/updatefw",
+                method="POST",
+                data=form,
+                timeout=OTA_UPLOAD_TIMEOUT,
+            )
+        )
+
+
+def _raise_for(status: int, body: str) -> None:
+    """Raise the matching error for an HTTP error status."""
+    if status >= 400:
+        detail = body.strip()[:200]
+        if status == 503 and "low memory" in detail.lower():
+            raise DuneWeaverBusyError(status, detail)
+        raise DuneWeaverResponseError(status, detail)
+
+
+def _ota_status(status: int, body: str) -> str:
+    """Pull the status word out of an /updatefw reply.
+
+    The contract is {"status", "code", "fw"}: "ok" flashed (the board reboots
+    ~1 s later), "ready"/"busy" is a probe result, "failed" means the image was
+    rejected. A board on an older build answers with the legacy
+    {"status": "<numeric code>"} instead, which reads as a failure — the right
+    outcome, since it can't tell us anything better.
+    """
+    if status in (401, 403):
+        raise DuneWeaverResponseError(
+            status, "the table's API password blocks firmware updates"
+        )
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict) and (word := payload.get("status")):
+        return str(word)
+    raise DuneWeaverResponseError(status, body.strip()[:200] or "empty /updatefw reply")

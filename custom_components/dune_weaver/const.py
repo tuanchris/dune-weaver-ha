@@ -11,12 +11,16 @@ DEFAULT_PORT = 80
 UPDATE_INTERVAL_SECONDS = 5
 # When the board reports heap pressure, HA backs its poll right off and defers
 # its heavy reads so it stops competing for the last few KB of heap (the app's
-# launch burst + /sand_patterns already runs the board near the 10 KB
+# launch burst + /sand_patterns already runs the board near the 12 KB
 # load-shedding floor).
 LOW_HEAP_INTERVAL_SECONDS = 30
 # heap_largest floor below which the board is "stressed" (CLAUDE.md: WARN <20k,
 # alert <12k). Above this, HA polls at the base cadence and loads its catalogs.
 HEAP_LARGEST_WARN = 20000
+# A catalog read that failed is retried after this long, doubling up to the max:
+# a full /sand_patterns read on every 5 s poll was the integration's worst load.
+LIBRARY_RETRY_MIN_SECONDS = 60
+LIBRARY_RETRY_MAX_SECONDS = 900
 
 # Effect names accepted by the firmware ($LED/Effect / /sand_led?effect=).
 LED_EFFECTS = [

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import timedelta
 from typing import Any
 
@@ -14,6 +15,8 @@ from .api import DuneWeaverClient, DuneWeaverError
 from .const import (
     DOMAIN,
     HEAP_LARGEST_WARN,
+    LIBRARY_RETRY_MAX_SECONDS,
+    LIBRARY_RETRY_MIN_SECONDS,
     LOW_HEAP_INTERVAL_SECONDS,
     UPDATE_INTERVAL_SECONDS,
 )
@@ -69,9 +72,15 @@ class DuneWeaverCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Pattern + playlist catalogs (/sand_patterns, /sand_playlists). Fetched
         # once and cached — the lists can be large and change rarely, so they're
         # reloaded only via the "Refresh library" button, not on the poll loop.
-        self._patterns: list[str] = []
-        self._playlists: list[str] = []
-        self._library_loaded = False
+        # None = not loaded yet. Each list is retried on its own, with backoff:
+        # retrying both on every poll made one failing /sand_playlists cost a
+        # full /sand_patterns read every 5 s.
+        self._patterns: list[str] | None = None
+        self._playlists: list[str] | None = None
+        # /sand_patterns ETag: a Refresh with an unchanged catalog is a 304.
+        self._patterns_etag: str | None = None
+        self._library_retry_at = 0.0
+        self._library_backoff = LIBRARY_RETRY_MIN_SECONDS
 
     async def _async_update_data(self) -> dict[str, Any]:
         try:
@@ -83,7 +92,7 @@ class DuneWeaverCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Be a good citizen on a single-client, heap-tight board: when it reports
         # heap pressure (e.g. the app's launch burst + /sand_patterns is running),
         # slow the poll right down and defer HA's own heavy reads so we stop
-        # competing for the last few KB and don't trip the 10 KB load-shedding
+        # competing for the last few KB and don't trip the 12 KB load-shedding
         # floor. heap_largest is absent on very old firmware -> treat as healthy.
         largest = status.get("heap_largest")
         heap_ok = not isinstance(largest, (int, float)) or largest >= HEAP_LARGEST_WARN
@@ -93,11 +102,13 @@ class DuneWeaverCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if heap_ok:
             if not self._settings_loaded:
                 await self._refresh_settings()
-            if not self._library_loaded:
-                self._library_loaded = await self._refresh_library()
+            if (
+                self._patterns is None or self._playlists is None
+            ) and time.monotonic() >= self._library_retry_at:
+                await self._refresh_library(only_missing=True)
         status["settings"] = self._settings
-        status["patterns"] = self._patterns
-        status["playlists"] = self._playlists
+        status["patterns"] = self._patterns or []
+        status["playlists"] = self._playlists or []
         return status
 
     async def _refresh_settings(self) -> None:
@@ -109,20 +120,33 @@ class DuneWeaverCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except DuneWeaverError as err:
             _LOGGER.debug("Could not load /sand_settings: %s", err)
 
-    async def _refresh_library(self) -> bool:
-        """Load the pattern + playlist catalogs. Returns True if both succeeded."""
-        ok = True
-        try:
-            self._patterns = await self.client.get_patterns()
-        except DuneWeaverError as err:
-            _LOGGER.debug("Could not load /sand_patterns: %s", err)
-            ok = False
-        try:
-            self._playlists = await self.client.get_playlists()
-        except DuneWeaverError as err:
-            _LOGGER.debug("Could not load /sand_playlists: %s", err)
-            ok = False
-        return ok
+    async def _refresh_library(self, *, only_missing: bool = False) -> None:
+        """Load the pattern + playlist catalogs (only the ones not loaded yet
+        with `only_missing`). A failure schedules the next try with backoff."""
+        failed = False
+        if not (only_missing and self._patterns is not None):
+            try:
+                patterns, self._patterns_etag = await self.client.get_patterns(
+                    self._patterns_etag if self._patterns is not None else None
+                )
+                if patterns is not None:  # None = 304, the cached list stands
+                    self._patterns = patterns
+            except DuneWeaverError as err:
+                _LOGGER.debug("Could not load /sand_patterns: %s", err)
+                failed = True
+        if not (only_missing and self._playlists is not None):
+            try:
+                self._playlists = await self.client.get_playlists()
+            except DuneWeaverError as err:
+                _LOGGER.debug("Could not load /sand_playlists: %s", err)
+                failed = True
+        if failed:
+            self._library_retry_at = time.monotonic() + self._library_backoff
+            self._library_backoff = min(
+                self._library_backoff * 2, LIBRARY_RETRY_MAX_SECONDS
+            )
+        else:
+            self._library_backoff = LIBRARY_RETRY_MIN_SECONDS
 
     # -- mutations (refresh so entities reflect the new state) -----------------
 
@@ -159,7 +183,6 @@ class DuneWeaverCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         table UI) that optimistic writes alone wouldn't surface."""
         await self._refresh_settings()
         await self._refresh_library()
-        self._library_loaded = True
         await self.async_request_refresh()
 
     async def async_run_pattern(self, path: str, clear: str | None = None) -> None:
